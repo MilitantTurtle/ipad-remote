@@ -1,0 +1,9 @@
+{
+  "name": "ipad-remote",
+  "private": true,
+  "type": "module",
+  "description": "55-60 fps hardware H.264 screen viewer and Synergy-style keyboard, mouse and clipboard control for jailbroken iOS 12 iPads from Windows",
+  "devDependencies": {
+    "puppeteer-core": "^24.10.0"
+  }
+}

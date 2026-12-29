@@ -1,0 +1,11 @@
+node_modules/
+__pycache__/
+*.pyc
+data/
+remote/data/
+*.log
+*.h264
+*.png
+*.lnk
+helper/pointer/pointer
+helper/probe/probe

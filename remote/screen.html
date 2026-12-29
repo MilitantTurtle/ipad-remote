@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>iPad Screen</title>
+<style>
+*{box-sizing:border-box} html,body{margin:0;height:100%;background:#111;color:#eee;font:14px system-ui,sans-serif;overflow:hidden}
+body{display:flex;flex-direction:column}
+nav{display:flex;gap:6px;align-items:center;padding:5px 8px;background:#1c1c1e}
+button,select{font:inherit;color:#eee;background:#333336;border:0;border-radius:6px;padding:5px 12px;cursor:pointer}
+button:hover,select:hover{background:#48484c} button:focus-visible,select:focus-visible{outline:2px solid #4da3ff}
+#fps{margin-left:4px;color:#8e8e93;font-variant-numeric:tabular-nums;min-width:52px}
+#status{margin-left:6px;color:#bbb}
+body.full nav{position:absolute;z-index:2;top:0;left:0;right:0;transform:translateY(calc(4px - 100%));opacity:0}
+body.full nav:hover{transform:none;opacity:1}
+#stage{position:relative;flex:1;min-height:0;overflow:hidden;touch-action:none}
+canvas{position:absolute;left:50%;top:50%}
+</style></head><body>
+<nav><button id="back">Back</button><button id="home">Home</button><button id="apps">App switcher</button>
+<button id="full">Full screen (F11)</button>
+<select id="mode" title="Capture method">
+<option value="1152 1536 5000 0">Clone 1152×1536 (60 fps CBR)</option>
+<option value="1344 1792 8000 0">Clone 1344×1792 (sharper)</option>
+<option value="1536 2048 12000 2">Mixed Redraw + Copy (1536×2048)</option>
+<option value="1536 2048 12000 1">Always Redraw (1536×2048)</option>
+<option value="1344 1792 5000 3">Buffer Copy Only (1 buffer)</option>
+</select><span id="fps"></span><span id="status" role="status"></span></nav>
+<div id="stage"><canvas id="screen" width="1536" height="2048"></canvas></div>
+<script type="module">
+const W = 1536, H = 2048;                   // the upright screen
+const $ = id => document.getElementById(id), stage = $('stage'), canvas = $('screen'), modeEl = $('mode');
+let currentMode = modeEl.value;
+const videoCmd = () => 'video ' + currentMode.replace(/ 0$/, '');
+const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+let ws = null, ready = false, angle = 270, scale = 1;
+const stats = window.stats = { frames: 0, drawn: 0, errors: 0 };    // read by the tests
+const send = text => { if (ready && ws.readyState === 1) ws.send(text); };
+// With the time the hand moved: the iPad needs it to tell a flick from a slow drag.
+const touch = (e, down) => send(`@${e.timeStamp.toFixed(1)} t ${place(e.clientX, e.clientY)} ${down}`);
+const status = text => { $('status').textContent = text; };
+
+// --- picture
+function layout() {
+    const side = angle % 180 !== 0;
+    scale = Math.min(stage.clientWidth / (side ? H : W), stage.clientHeight / (side ? W : H));
+    canvas.style.width = W * scale + 'px'; canvas.style.height = H * scale + 'px';
+    canvas.style.transform = `translate(-50%, -50%) rotate(${angle}deg)`;
+}
+new ResizeObserver(layout).observe(stage);
+
+// The iPad's stream header does not say that its frames are already in order, so the decoder would hold several back "in
+// case" (all of them, on a still screen). This adds the statement to the header: H.264 annex E, bitstream_restriction.
+const startAt = (d, i) => { while (i + 3 < d.length && (d[i] || d[i + 1] || d[i + 2] || d[i + 3] !== 1)) i++; return i + 3 < d.length ? i : d.length; };
+function framesInOrder(data) {
+    let from = startAt(data, 0);
+    while (from < data.length && (data[from + 4] & 31) !== 7) from = startAt(data, from + 4);
+    if (from >= data.length) return data;
+    const to = startAt(data, from + 4), raw = [];
+    for (let i = from + 4; i < to; i++) if (!(data[i] === 3 && !data[i - 1] && !data[i - 2])) raw.push(data[i]);
+    let bits = raw.map(b => b.toString(2).padStart(8, '0')).join(''), at = 32;
+    const take = n => { at += n; return bits.slice(at - n, at); };
+    const number = () => { let z = 0; while (take(1) === '0') z++; return z ? parseInt('1' + take(z), 2) - 1 : 0; };
+    const write = v => { const b = (v + 1).toString(2); return '0'.repeat(b.length - 1) + b; };
+    if (raw[1] !== 66) return data;                         // baseline only
+    number(); number();                                     // id, frame number size
+    const order = number(); if (order === 0) number(); else if (order === 1) return data;
+    const kept = number(); take(1); number(); number();     // frames kept, gaps, width, height
+    if (take(1) === '0') take(1);
+    take(1); if (take(1) === '1') for (let i = 0; i < 4; i++) number();     // cropping
+    const skipHrd = () => { const n = number() + 1; take(8); for (let i = 0; i < n; i++) { number(); number(); take(1); } take(20); };
+    const tail = '11' + write(0) + write(0) + write(16) + write(16) + write(0) + write(Math.max(1, kept)) + '1';
+    if (take(1) === '0') {
+        bits = bits.slice(0, at - 1) + '1' + '00000000' + tail;
+    } else {
+        if (take(1) === '1' && parseInt(take(8), 2) === 255) take(32);      // aspect ratio
+        if (take(1) === '1') take(1);                                       // overscan
+        if (take(1) === '1') { take(4); if (take(1) === '1') take(24); }    // colour and full-range flags
+        if (take(1) === '1') { number(); number(); }                        // chroma
+        if (take(1) === '1') take(65);                                      // timing
+        const nalH = take(1); if (nalH === '1') skipHrd();
+        const vclH = take(1); if (vclH === '1') skipHrd();
+        if (nalH === '1' || vclH === '1') take(1);
+        take(1);                                                            // picture structure
+        if (at > bits.length || take(1) === '1') return data;               // it has these extras already
+        bits = bits.slice(0, at - 1) + tail;
+    }
+    bits += '0'.repeat(-bits.length & 7);
+    const nal = [];
+    for (let i = 0; i < bits.length; i += 8) {
+        const b = parseInt(bits.slice(i, i + 8), 2);
+        if (b < 4 && nal.length > 1 && !nal.at(-1) && !nal.at(-2)) nal.push(3);
+        nal.push(b);
+    }
+    const out = new Uint8Array(from + 4 + nal.length + data.length - to);
+    out.set(data.subarray(0, from + 4)); out.set(nal, from + 4); out.set(data.subarray(to), from + 4 + nal.length);
+    return out;
+}
+window.framesInOrder = framesInOrder;   // for the tests
+
+let decoder = null, decoderHead = '';
+function decode(key, data) {
+    if (key) {
+        data = framesInOrder(data);
+        const at = data.findIndex((b, i) => !b && !data[i + 1] && !data[i + 2] && data[i + 3] === 1 && (data[i + 4] & 31) === 7);
+        const head = at >= 0 ? [...data.slice(at + 4, startAt(data, at + 4))].join(',') : '';
+        if (decoder && head && head !== decoderHead) {
+            if (decoder.state !== 'closed') decoder.close();
+            decoder = null;
+        }
+        decoderHead = head;
+    }
+    if (!decoder) {
+        if (!key) return;
+        const at = data.findIndex((b, i) => !b && !data[i + 1] && !data[i + 2] && data[i + 3] === 1 && (data[i + 4] & 31) === 7);
+        const codec = 'avc1.' + [...data.slice(at + 5, at + 8)].map(b => b.toString(16).padStart(2, '0')).join('');
+        const mine = decoder = new VideoDecoder({
+            output(f) { ctx.drawImage(f, 0, 0, W, H); f.close(); stats.drawn++; },
+            error(e) { console.error(e); stats.errors++; if (decoder === mine) { decoder = null; send('key'); } },
+        });
+        decoder.configure({ codec, optimizeForLatency: true });
+    }
+    decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: performance.now() * 1000, data }));
+}
+
+let lastDrawn = 0;
+setInterval(() => {
+    const n = stats.drawn - lastDrawn;
+    lastDrawn = stats.drawn;
+    $('fps').textContent = ready ? (n ? `${n} fps` : 'still') : '';
+}, 1000);
+
+modeEl.addEventListener('change', () => {
+    modeEl.blur();
+    currentMode = modeEl.value;
+    if (ready) send(videoCmd());
+});
+
+// --- connection
+function connect() {
+    if (ws || document.hidden) return;
+    status('Connecting…');
+    let why = '';
+    const url = new URL('ipad', location.href); url.protocol = 'ws:';
+    const mine = ws = new WebSocket(url); ws.binaryType = 'arraybuffer';
+    ws.onmessage = ({ data }) => {
+        if (typeof data !== 'string') {
+            const v = new DataView(data);
+            send('got ' + v.getUint32(0));
+            stats.frames++;
+            decode(v.getUint8(4) === 1, new Uint8Array(data, 5));
+            return;
+        }
+        const [what] = data.split(' ', 1), rest = data.slice(what.length + 1);
+        if (what === 'ready') { ready = true; status(''); send(videoCmd()); if (document.hasFocus()) send('focus 1'); }
+        if (what === 'ready' || what === 'angle') { angle = +rest; layout(); }
+        if (what === 'noback') swipeBack();
+        if (what === 'gone') why = rest;
+        if (what === 'novideo') status('The iPad could not send video: ' + rest);
+        if (what === 'note') { status(rest); setTimeout(() => ready && status(''), 4000); }
+    };
+    ws.onclose = () => {
+        if (ws !== mine) return;
+        ws = null; ready = false; touching = homeHeld = false; decoder?.state !== 'closed' && decoder?.close(); decoder = null;
+        if (!document.hidden) { status((why || 'Disconnected.') + ' Trying again…'); setTimeout(connect, 3000); }
+    };
+}
+document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { letGo(); send('video 0 0 0'); }
+    else if (ready) send(videoCmd()); else connect();
+});
+
+// --- mouse. Positions go to the iPad in pixels of its upright screen.
+function place(x, y) {
+    const b = stage.getBoundingClientRect(), a = angle * Math.PI / 180;
+    const dx = (x - b.left - b.width / 2) / scale, dy = (y - b.top - b.height / 2) / scale;
+    const fit = (v, max) => Math.max(1, Math.min(max - 2, Math.round(v)));
+    return fit(dx * Math.cos(a) + dy * Math.sin(a) + W / 2, W) + ' ' + fit(-dx * Math.sin(a) + dy * Math.cos(a) + H / 2, H);
+}
+// The same for a place given as fractions of the picture as you see it.
+function part(fx, fy) {
+    const b = stage.getBoundingClientRect(), side = angle % 180 !== 0;
+    return place(b.left + b.width / 2 + (fx - 0.5) * (side ? H : W) * scale, b.top + b.height / 2 + (fy - 0.5) * (side ? W : H) * scale);
+}
+let touching = false, homeHeld = false, swiping = false, wheelAt = 0, backY = 0.5;
+async function swipeBack() {        // the app shows no "‹" arrow: swipe in from the left edge instead
+    if (touching || swiping) return;
+    swiping = true;
+    for (let i = 0; i <= 14; i++) { send(`t ${part(0.001 + 0.55 * i / 14, backY)} 1`); await sleep(14); }
+    send(`t ${part(0.56, backY)} 0`);
+    swiping = false;
+}
+async function home(times) { for (let i = 0; i < times; i++) { send('home 1'); await sleep(70); send('home 0'); await sleep(110); } }
+
+stage.addEventListener('pointerdown', e => {
+    e.preventDefault(); window.focus();
+    if (swiping) return;
+    if (e.button === 0) { stage.setPointerCapture(e.pointerId); touching = true; touch(e, 1); }
+    if (e.button === 1) { homeHeld = true; send('home 1'); }
+    if (e.button === 2 || e.button === 3) {
+        const b = stage.getBoundingClientRect();
+        backY = Math.max(0.15, Math.min(0.85, (e.clientY - b.top) / b.height));
+        send(`t ${place(e.clientX, e.clientY)} 0`); send('back');
+    }
+});
+stage.addEventListener('pointermove', e => {
+    // With another button already held, pressing or lifting a button arrives as a move.
+    if (touching && !(e.buttons & 1)) lift(e); else if (touching) touch(e, 1);
+});
+function lift(e) { touching = false; touch(e, 0); }
+stage.addEventListener('pointerup', e => {
+    if (touching && !(e.buttons & 1)) lift(e);
+    if (homeHeld && !(e.buttons & 4)) { homeHeld = false; send('home 0'); }
+});
+stage.addEventListener('pointercancel', e => { if (touching) lift(e); });
+stage.addEventListener('wheel', e => {
+    e.preventDefault();
+    if (touching || swiping) return;
+    const unit = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1;
+    if (e.timeStamp - wheelAt > 200) send(`t ${place(e.clientX, e.clientY)} 0`);        // where the scroll starts
+    wheelAt = e.timeStamp;
+    send(`w ${(-e.deltaX * unit * 1.2).toFixed(1)} ${(-e.deltaY * unit * 1.2).toFixed(1)}`);
+}, { passive: false });
+for (const t of ['contextmenu', 'auxclick', 'mousedown', 'mouseup']) stage.addEventListener(t, e => e.preventDefault());
+
+const act = (id, fn) => $(id).addEventListener('click', () => { fn(); $(id).blur(); });
+act('back', () => { backY = 0.5; send(`t ${part(0.999, 0.5)} 0`); send('back'); });
+act('home', () => home(1)); act('apps', () => home(2)); act('full', full);
+function full() { document.body.classList.toggle('full'); window.pywebview.api.fullscreen(); }
+
+// --- keyboard: USB usage numbers. screen.py turns them into what the iPad needs.
+const KEYS = { Enter: 40, Escape: 41, Backspace: 42, Tab: 43, Space: 44, Minus: 45, Equal: 46, BracketLeft: 47, BracketRight: 48,
+    Backslash: 50, Semicolon: 51, Quote: 52, Backquote: 53, Comma: 54, Period: 55, Slash: 56, CapsLock: 57, Insert: 73, Home: 74,
+    PageUp: 75, Delete: 76, End: 77, PageDown: 78, ArrowRight: 79, ArrowLeft: 80, ArrowDown: 81, ArrowUp: 82, NumpadDivide: 84,
+    NumpadMultiply: 85, NumpadSubtract: 86, NumpadAdd: 87, NumpadEnter: 88, NumpadDecimal: 99, IntlBackslash: 100,
+    ControlLeft: 224, ShiftLeft: 225, AltLeft: 226, ControlRight: 228, ShiftRight: 229, AltRight: 230 };
+for (let i = 0; i < 26; i++) KEYS['Key' + String.fromCharCode(65 + i)] = 4 + i;
+for (let i = 1; i <= 10; i++) { KEYS['Digit' + i % 10] = 29 + i; KEYS['Numpad' + i % 10] = 88 + i; }
+for (let i = 1; i <= 12; i++) KEYS['F' + i] = 57 + i;
+const held = new Set();
+window.addEventListener('keydown', e => {
+    if (e.code === 'F11') { e.preventDefault(); if (!e.repeat) full(); return; }
+    const u = KEYS[e.code];
+    if (!u || (e.altKey && e.code === 'F4')) return;
+    e.preventDefault();
+    if (e.repeat || held.has(u)) return;
+    // Windows adds a Ctrl of its own before AltGr.
+    if (e.key === 'AltGraph' && held.delete(224)) send('press 224 0');
+    const altGr = e.key === 'AltGraph' || e.getModifierState('AltGraph');
+    const cp = ((!e.ctrlKey && !e.metaKey) || altGr) && (!e.altKey || altGr) && [...e.key].length === 1 ? e.key.codePointAt(0) : 0;
+    held.add(u); send(cp > 32 && cp !== 127 ? `press ${u} 1 ${cp}` : `press ${u} 1`);
+}, true);
+window.addEventListener('keyup', e => {
+    const u = KEYS[e.code];
+    if (!u) return;
+    e.preventDefault();
+    if (held.delete(u)) send(`press ${u} 0`);
+}, true);
+function letGo() { held.clear(); touching = homeHeld = false; send('release'); }
+window.addEventListener('blur', () => { letGo(); send('focus 0'); });
+window.addEventListener('focus', () => send('focus 1'));
+
+layout(); connect();
+</script></body></html>
