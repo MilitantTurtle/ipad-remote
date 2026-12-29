@@ -16,8 +16,10 @@ REAL = "ipad" in sys.argv[1:]
 
 # Stands in for ssh and the iPad helper: writes down what it is told and answers pings.
 FAKE = """
-import sys
-out = open(sys.argv[1], "w")
+import sys, time
+if len(sys.argv) > 2 and sys.argv[2].startswith("delay="):
+    time.sleep(float(sys.argv[2].split("=", 1)[1]))
+out = open(sys.argv[1], "a")
 print("ready 270", flush=True)
 quiet, lines = False, []
 for line in sys.stdin:
@@ -214,18 +216,47 @@ class Switching(unittest.TestCase):
     def test_ipad_stops_answering(self):
         self.begin(fake_args=["quiet"])
         self.assertTrue(until(lambda: self.ctl.state == "on"))
+        self.ctl.settings["command"] = [sys.executable, "-c", "raise SystemExit(255)"]
         start = time.monotonic()
         key(0x43); key(0x43, True)
-        self.assertTrue(until(lambda: self.ctl.state == "off"))
-        self.assertLess(time.monotonic() - start, 3.5)
-        self.assertEqual(self.told[-1][0], "problem")
+        self.assertTrue(until(lambda: self.ctl.state == "reconnecting"))
+        self.assertLess(time.monotonic() - start, 2.5)
+        self.assertEqual(len(self.ctl.hooks), 2)                # keeps swallowing keys so typing never leaks to the PC
+        self.assertTrue(until(lambda: any(t[0] == "lost" for t in self.told), 2.0))
+        key(0xA2); key(0x5B); key(0x5B, True); key(0xA2, True)  # hotkey returns to the PC
+        self.assertTrue(until(lambda: self.ctl.state == "off" and not self.ctl.hooks))
+
+    def test_fast_drop_reconnects_and_delivers_buffered_keys(self):
+        self.begin()
+        self.assertTrue(until(lambda: self.ctl.state == "on" and "show" in self.lines()))
+        self.ctl.settings["command"] = [sys.executable, "-c", FAKE, str(self.file), "delay=0.25"]
+        self.ctl.link.p.kill()
+        self.assertTrue(until(lambda: self.ctl.state == "reconnecting"))
+        self.assertEqual(len(self.ctl.hooks), 2)
+        key(0x41); key(0x41, True); key(0x42); key(0x42, True)  # typed during the <1 s reconnect gap
+        self.assertTrue(until(lambda: self.ctl.state == "on", 1.5))
+        self.assertNotIn("lost", [t[0] for t in self.told])     # reconnected under 1 s without flashing an error
+        cp_a = c.char_for_key(0x41, c.user32.MapVirtualKeyW(0x41, 0), False, ())
+        cp_b = c.char_for_key(0x42, c.user32.MapVirtualKeyW(0x42, 0), False, ())
+        want = [f"c 4 {cp_a}" if cp_a else "k 4 1", "k 4 0", f"c 5 {cp_b}" if cp_b else "k 5 1", "k 5 0"]
+        self.assertTrue(until(lambda: self.lines()[-4:] == want))
 
     def test_connection_drops(self):
         self.begin()
         self.assertTrue(until(lambda: self.ctl.state == "on"))
+        self.ctl.settings["command"] = [sys.executable, "-c", "import time; time.sleep(0.05); raise SystemExit(255)"]
         self.ctl.link.p.kill()
-        self.assertTrue(until(lambda: self.ctl.state == "off"))
-        self.assertEqual(self.told[-1], ("problem", "Lost the connection to the iPad."))
+        self.assertTrue(until(lambda: self.ctl.state == "reconnecting"))
+        self.assertEqual(len(self.ctl.hooks), 2)                # PC keyboard stays guarded on drop
+        key(0x41); key(0x41, True)
+        self.assertFalse(c.user32.GetAsyncKeyState(0x41) & 0x8000)
+        self.assertNotIn("lost", [t[0] for t in self.told])     # quiet for the first second
+        self.assertTrue(until(lambda: any(t[0] == "lost" for t in self.told), 2.0))
+        self.assertTrue(until(lambda: self.ctl.pending == [], 2.0))     # buffered keys wiped once replay window passes
+        key(0x42); key(0x42, True)
+        self.assertEqual((self.ctl.pending, len(self.ctl.hooks)), ([], 2))
+        key(0xA2); key(0x5B); key(0x5B, True); key(0xA2, True)  # hotkey explicitly returns control to the PC
+        self.assertTrue(until(lambda: self.ctl.state == "off" and not self.ctl.hooks))
 
     def test_cannot_connect(self):
         self.begin(command=[sys.executable, "-c", "raise SystemExit(255)"])

@@ -129,7 +129,6 @@ static void buildKeyMap(void) {
     void (*gsInit)(void) = dlsym(gs, "GSInitialize");
     void *(*kbCreate)(CFStringRef, uint32_t) = dlsym(gs, "GSKeyboardCreate");
     void (*kbRelease)(void *) = dlsym(gs, "GSKeyboardRelease");
-    uint32_t (*hwType)(void) = dlsym(gs, "GSKeyboardGetHWKeyboardType");
     if (!kbCreate) return;
     if (gsInit) gsInit();
 
@@ -148,7 +147,7 @@ static void buildKeyMap(void) {
     }
     if (!hw || !hw.length || [hw isEqualToString:@"Automatic"]) hw = @"US";
 
-    void *kb = kbCreate((CFStringRef)hw, hwType ? hwType() : 0);
+    void *kb = kbCreate((CFStringRef)hw, 0);
     if (!kb) kb = kbCreate(CFSTR("US"), 0);
     if (!kb) return;
 

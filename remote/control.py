@@ -17,7 +17,10 @@ DEFAULTS = {
     "key": os.environ.get("IPAD_REMOTE_KEY") or str(Path.home() / ".ssh" / "ipad_ed25519"),
 }
 KEEP_OPEN = 60      # seconds the iPad helper stays ready after use
-LOST_AFTER = 2.5    # seconds without an answer before the PC takes its keyboard and mouse back
+LOST_AFTER = 1.5    # seconds without an answer before treating the connection as lost
+WARN_AFTER = 1.0    # seconds to retry silently and buffer input before warning on screen
+REPLAY_LIMIT = 2.0  # max seconds after a drop that buffered input may still be replayed
+RETRY_EVERY = 2.0   # seconds between background reconnect attempts while guarding the PC keyboard
 CLIP_LIMIT = 500_000    # bytes of text; the iPad helper has the same limit
 TEST = os.environ.get("IPAD_CONTROL_TEST") == "1"   # tests only: act on marked events and leave real ones alone
 TEST_MARK = 0x1BAD0
@@ -429,8 +432,11 @@ class Control(threading.Thread):
         super().__init__(daemon=True)
         self.settings, self.tell = settings, tell   # tell(state, text) reports to the window
         self.requests = queue.Queue()
-        self.link, self.state = None, "off"         # off, connecting, on, stopping
+        self.link, self.state = None, "off"         # off, connecting, on, reconnecting, stopping
         self.hooks, self.idle_since = [], 0
+        self.lost_at = self.reconnect_started = self.next_retry = 0.0
+        self.pending, self.buffering, self.warned = [], False, False
+        self.pending_dx = self.pending_dy = 0.0
         self.recording = None
         self.stuck = set()      # ordinary keys that were already down before the hotkey was touched
         self.running = True
@@ -508,7 +514,7 @@ class Control(threading.Thread):
 
     # --- switching
     def toggle(self):
-        self.stop() if self.state in ("on", "connecting") else self.start_control()
+        self.stop() if self.state in ("on", "connecting", "reconnecting") else self.start_control()
 
     def start_control(self):
         if self.state != "off":
@@ -528,9 +534,23 @@ class Control(threading.Thread):
             self.state = "off"
             self.tell("problem", "Could not start the connection to the iPad.")
 
+    def _send(self, line):
+        if self.state == "on" and self.link and not self.link.closed:
+            self.link.send(line)
+        elif self.state == "reconnecting" and (self.buffering or self.pending) and len(self.pending) < 256:
+            self._flush_pending_move()
+            self.pending.append(line)
+
+    def _flush_pending_move(self):
+        if self.pending_dx or self.pending_dy:
+            self.pending.append(f"{stamp()}m {self.pending_dx:.2f} {self.pending_dy:.2f}")
+            self.pending_dx = self.pending_dy = 0.0
+
     def _take(self):
         self.held_before = keys_down()
-        self.down, self.keyboard = set(), Keyboard(self.settings, self.clipboard, self.link.send)
+        self.pending, self.buffering, self.warned = [], False, False
+        self.pending_dx = self.pending_dy = 0.0
+        self.down, self.keyboard = set(), Keyboard(self.settings, self.clipboard, self._send)
         self.live_chord = Chord(self.hot)
         self.link.fast, self.link.heard = True, time.monotonic()
         self.saved_cursor = wt.POINT()
@@ -550,17 +570,67 @@ class Control(threading.Thread):
         self.clipboard.use(self.settings["clipboard"])
         self.tell("on", None)
 
+    def _lose(self):
+        """Keep the PC hooks engaged so interrupted typing never leaks into a PC window; try reconnecting at once."""
+        if self.link:
+            link, self.link = self.link, None
+            link.close()
+        now = time.monotonic()
+        self.state, self.lost_at = "reconnecting", now
+        self.buffering, self.warned = True, False
+        mods = {u: ks for u, ks in self.keyboard.sent.items() if u >= 224}
+        self.keyboard.sent = mods
+        self.pending = [f"k {k} 1" for ks in mods.values() for k in ks]
+        self.pending_dx = self.pending_dy = 0.0
+        self.clipboard.use(False)
+        self._try_reconnect(now)
+
+    def _try_reconnect(self, now):
+        if self.state != "reconnecting" or self.link is not None:
+            return
+        try:
+            self.link = Link(self.command(), lambda link, what: self.request(what, link), self.clipboard.from_ipad)
+            self.reconnect_started = now
+        except OSError as e:
+            log(f"could not start ssh: {e}")
+            self.link = None
+            self.next_retry = now + (0.25 if now - self.lost_at < WARN_AFTER else RETRY_EVERY)
+
+    def _resume(self):
+        now = time.monotonic()
+        self.link.fast, self.link.heard = True, now
+        self.state = "on"
+        self.link.send(f"share {int(self.settings['clipboard'])}")
+        self.link.send("show")
+        self.clipboard.use(self.settings["clipboard"])
+        if now - self.lost_at <= REPLAY_LIMIT:
+            self._flush_pending_move()
+            for line in self.pending:
+                self.link.send(line)
+        else:
+            mods = {u: ks for u, ks in self.keyboard.sent.items() if u >= 224}
+            self.keyboard.sent = mods
+            for ks in mods.values():
+                for k in ks:
+                    self.link.send(f"k {k} 1")
+        self.pending, self.buffering, self.warned = [], False, False
+        self.pending_dx = self.pending_dy = 0.0
+        self.tell("on", None)
+
     def stop(self, problem=None, wait_for_keys=False):
         was, self.state = self.state, "off"
+        self.pending, self.buffering, self.warned = [], False, False
+        self.pending_dx = self.pending_dy = 0.0
         if self.link and not self.link.closed:
-            if was == "connecting":
+            if was in ("connecting", "reconnecting"):
                 self.link.close()
+                self.link = None
             else:
                 self.link.send("hide")
                 self.link.fast = False
         self.clipboard.use(False)
         self.idle_since = time.monotonic()
-        if was == "on" and wait_for_keys and self.down:
+        if was in ("on", "reconnecting") and wait_for_keys and self.down:
             self.state = "stopping"     # swallow the hotkey's own keys until they are let go
         else:
             self._unhook()
@@ -597,29 +667,40 @@ class Control(threading.Thread):
         if u is None:
             self.down.discard(group)
             return made_up(scan, extended)
+        if self.state == "reconnecting" and not self.buffering:
+            if not up and u < 224:
+                return True
+            if up and u not in self.keyboard.sent:
+                return True
         cp = char_for_key(vk, scan, extended, self.keyboard.sent.keys()) if not up and self.settings.get("match_layout", True) else None
         if not self.keyboard.key(u, up, cp):
             self.tell("note", "That text is too long to paste on the iPad")
         return True
 
     def on_mouse(self, message, dx, dy, data):
-        if self.state != "on":
+        if self.state not in ("on", "reconnecting"):
+            return True
+        if self.state == "reconnecting" and not self.buffering:
             return True
         high = ctypes.c_short(data >> 16).value
         if message == 0x200:
             if dx or dy:
                 s = self.settings["speed"]
-                self.link.move(dx * s, dy * s)
+                if self.state == "on":
+                    self.link.move(dx * s, dy * s)
+                else:
+                    self.pending_dx += dx * s
+                    self.pending_dy += dy * s
         elif message in (0x201, 0x202):
-            self.link.send(f"{stamp()}b {int(message == 0x201)}")
+            self._send(f"{stamp()}b {int(message == 0x201)}")
         elif message == 0x204 or (message == 0x20B and high == 1):      # right, or the side Back button
-            self.link.send("back")
+            self._send("back")
         elif message in (0x207, 0x208):                                 # middle
-            self.link.send(f"home {int(message == 0x207)}")
+            self._send(f"home {int(message == 0x207)}")
         elif message == 0x20A:
-            self.link.send(f"w 0 {high:g}")                             # 120 for each click of the wheel
+            self._send(f"w 0 {high:g}")                                 # 120 for each click of the wheel
         elif message == 0x20E:
-            self.link.send(f"w {-high:g} 0")
+            self._send(f"w {-high:g} 0")
         return True
 
     def _key_hook(self, code, w, l):
@@ -650,19 +731,25 @@ class Control(threading.Thread):
 
     # --- the loop
     def _handle(self, what, value):
-        if what == "ready" and value is self.link and self.state == "connecting":
-            self._take()
+        if what == "ready" and value is self.link:
+            if self.state == "connecting":
+                self._take()
+            elif self.state == "reconnecting":
+                self._resume()
         elif what == "closed" and value is self.link:
             self.link = None
             if self.state == "connecting":
                 self.stop("Can't reach the iPad. Is it awake, on Wi-Fi and jailbroken?")
             elif self.state == "on":
-                self.stop("Lost the connection to the iPad.")
+                self._lose()
+            elif self.state == "reconnecting":
+                now = time.monotonic()
+                self.next_retry = now + (0.25 if now - self.lost_at < WARN_AFTER else RETRY_EVERY)
         elif what == "toggle":
             self.toggle()
-        elif what == "stop" and self.state in ("on", "connecting"):
+        elif what == "stop" and self.state in ("on", "connecting", "reconnecting"):
             self.stop()
-        elif what == "stop_wait" and self.state == "on":
+        elif what == "stop_wait" and self.state in ("on", "reconnecting"):
             self.stop(wait_for_keys=True)
         elif what == "unhook" and self.state == "stopping":
             self.state = "off"
@@ -712,9 +799,7 @@ class Control(threading.Thread):
                     self.stop("The iPad did not answer.")
             elif self.state == "on":
                 if now - self.link.heard > LOST_AFTER:
-                    link = self.link
-                    self.stop("The iPad stopped answering.")
-                    link.close()
+                    self._lose()
                 elif now - desktop_check > 0.25:    # Ctrl+Alt+Del, a lock or an admin prompt: hand everything back
                     desktop_check = now
                     d = user32.OpenInputDesktop(0, False, 0x100)
@@ -722,6 +807,30 @@ class Control(threading.Thread):
                         user32.CloseDesktop(d)
                     else:
                         self.stop()
+            elif self.state == "reconnecting":
+                if now - desktop_check > 0.25:
+                    desktop_check = now
+                    d = user32.OpenInputDesktop(0, False, 0x100)
+                    if d:
+                        user32.CloseDesktop(d)
+                    else:
+                        self.stop()
+                        continue
+                if self.buffering and now - self.lost_at >= WARN_AFTER:
+                    self.buffering = False
+                if not self.warned and now - self.lost_at >= WARN_AFTER:
+                    self.warned = True
+                    log("Lost the connection to the iPad; keeping PC keyboard locked while reconnecting.")
+                    self.tell("lost", None)
+                if self.pending and now - self.lost_at >= REPLAY_LIMIT:
+                    self.pending = []
+                    self.pending_dx = self.pending_dy = 0.0
+                if self.link and now - self.reconnect_started > 6:
+                    link, self.link = self.link, None
+                    link.close()
+                    self.next_retry = now + RETRY_EVERY
+                elif self.link is None and now >= self.next_retry:
+                    self._try_reconnect(now)
 
 
 # --- tray icon ---------------------------------------------------------------------------------------
@@ -934,12 +1043,14 @@ def main():
     browse["command"] = pick_key
     speed.bind("<ButtonRelease-1>", lambda e: keep("speed", round(speed.get(), 2)))
 
-    def show_banner(text, seconds=None):
+    def show_banner(text, seconds=None, alert=False):
         nonlocal hide_job
         if hide_job:
             root.after_cancel(hide_job)
             hide_job = None
-        banner_text["text"] = text
+        bg = "#c42b1c" if alert else "#1769e0"
+        banner.configure(bg=bg)
+        banner_text.configure(bg=bg, text=text)
         banner.update_idletasks()
         banner.geometry(f"+{(banner.winfo_screenwidth() - banner_text.winfo_reqwidth()) // 2}+24")
         banner.deiconify()
@@ -983,6 +1094,10 @@ def main():
                 if state == "on":
                     status["text"] = "Controlling the iPad."
                     show_banner(f"Controlling the iPad  ·  {hotkey_name(settings['hotkey'])} to come back")
+                elif state == "lost":
+                    key_txt = hotkey_name(settings["hotkey"])
+                    status["text"] = f"Lost connection to the iPad (reconnecting…). PC typing stays blocked — press {key_txt} to return to the PC."
+                    show_banner(f"iPad disconnected — PC typing blocked (reconnecting…)  ·  Press {key_txt} for PC", alert=True)
                 elif state == "connecting":
                     status["text"] = text
                     show_banner(text)
