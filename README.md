@@ -4,6 +4,10 @@ Stream and control a jailbroken **iOS 12** iPad from a Windows PC at **55–60 f
 
 No Cydia/Sileo screen-sharing tweaks, no VNC server, no background daemon, and no code injection into iOS system processes. Everything talks over a single on-demand SSH pipe to a standalone helper binary (`/var/root/ipad-remote/pointer`) that exits as soon as you close the window or disconnect — so rebooting into an unjailbroken state leaves iOS completely untouched.
 
+<p align="center">
+  <img src="assets/ipad-screen.png" alt="iPad Screen window streaming live H.264 video from an iOS 12 iPad" width="900">
+</p>
+
 ---
 
 ## Features
@@ -14,6 +18,14 @@ No Cydia/Sileo screen-sharing tweaks, no VNC server, no background daemon, and n
 - **Universal keyboard layout matching** — Automatically translates what your Windows keyboard layout types (US, UK, German QWERTZ, French AZERTY, Nordic, Dvorak, `AltGr` symbols, etc.) into the exact hardware key combination your iPad's active keyboard layout expects, while keeping `Ctrl+C` / `Ctrl+V` working as `Cmd+C` / `Cmd+V`.
 - **Two-way text clipboard** — Copy text on Windows and press `Ctrl+V` on the iPad (sent only when you paste), or copy text on the iPad and paste it on Windows.
 - **Smart Back button** — Right-clicking (or pressing your mouse's side Back button) finds and taps the active iOS navigation bar's `‹` back arrow, or performs an iOS left-edge back-swipe in `iPad Screen` when no arrow is present.
+
+<p align="center">
+  <img src="assets/ipad-control.png" alt="iPad Control settings window on Windows" width="490">
+</p>
+
+<p align="center">
+  <img src="assets/hud-banners.png" alt="Top-of-screen active control and disconnect-guard HUD banners" width="820">
+</p>
 
 ---
 

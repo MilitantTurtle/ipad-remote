@@ -6,6 +6,7 @@ remote/data/
 *.log
 *.h264
 *.png
+!assets/*.png
 *.lnk
 helper/pointer/pointer
 helper/probe/probe
