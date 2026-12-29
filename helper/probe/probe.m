@@ -8,6 +8,7 @@
 //   probe counter <seconds> <0|1>                                screen updates a second; 1: while capturing each one
 //   probe surfaces <seconds>                                     every surface we can open, and which ones change
 //   probe clipsave | cliprestore <file>                          keep the clipboard safe during a test
+//   probe fast [on|off]                                          check or toggle Reduce Transparency & Reduce Motion
 //   probe dot <seconds>                                          moving dot
 #import <Foundation/Foundation.h>
 #import <CoreMedia/CoreMedia.h>
@@ -378,6 +379,27 @@ static int clip(BOOL save, NSString *file) {
     return 0;
 }
 
+// --- fast: check or set Reduce Transparency & Reduce Motion (frees GPU blur & zoom overhead) -------
+static int fastEffects(const char *arg) {
+    setgid(501);
+    setuid(501);
+    void *h = dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW);
+    uint8_t (*getC)(void) = h ? dlsym(h, "_AXSEnhanceBackgroundContrastEnabled") : NULL;
+    void (*setC)(uint8_t) = h ? dlsym(h, "_AXSSetEnhanceBackgroundContrastEnabled") : NULL;
+    uint8_t (*getM)(void) = h ? dlsym(h, "_AXSReduceMotionEnabled") : NULL;
+    void (*setM)(uint8_t) = h ? dlsym(h, "_AXSSetReduceMotionEnabled") : NULL;
+    if (!getC || !setC || !getM || !setM) { printf("missing Accessibility symbols\n"); return 1; }
+    if (!strcmp(arg, "on") || !strcmp(arg, "off")) {
+        uint8_t v = !strcmp(arg, "on");
+        setC(v);
+        setM(v);
+        CFPreferencesAppSynchronize(CFSTR("com.apple.Accessibility"));
+        usleep(200000);
+    }
+    printf("reduce_transparency=%d reduce_motion=%d\n", getC(), getM());
+    return 0;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         setvbuf(stdout, NULL, _IONBF, 0);
@@ -394,6 +416,7 @@ int main(int argc, char **argv) {
             return encode(atoi(argv[2]), atoi(argv[3]), MIN(atof(argv[4]), 10), NO, YES, argc > 5 ? argv[5] : NULL);
         if (!strcmp(m, "clipsave") && argc > 2) return clip(YES, @(argv[2]));
         if (!strcmp(m, "cliprestore") && argc > 2) return clip(NO, @(argv[2]));
+        if (!strcmp(m, "fast")) return fastEffects(argc > 2 ? argv[2] : "status");
         if (!strcmp(m, "counter") && argc > 3) return counter(MIN(atof(argv[2]), 10), atoi(argv[3]));
         if (!strcmp(m, "surfaces") && argc > 2) return surfaces(MIN(atof(argv[2]), 8));
         if (!strcmp(m, "buffers") && argc > 2) return buffers(MIN(atof(argv[2]), 10));

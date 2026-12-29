@@ -127,10 +127,31 @@ The helper binary (`helper/pointer`) is cross-compiled for `arm64-apple-ios12.0`
 The toolbar dropdown in `iPad Screen` switches capture pipelines live without reconnecting:
 
 - **Clone 1152×1536 (60 fps CBR)** *(default)* — Hardware display-clone pipeline (`FigScreenCaptureController`) at `1152×1536` with a 5 Mbit/s 1:1 per-frame rate cap for smooth 60 fps animations over Wi-Fi and zero idle traffic when the screen is still.
-- **Clone 1344×1792 (sharper)** — Higher-resolution hardware display clone at 8 Mbit/s (sharpest 60 fps text).
-- **Mixed Redraw + Copy (1536×2048)** — Full Retina resolution combining `CARenderServerRenderDisplay` with `IOMobileFramebuffer` buffer copies during heavy blur animations.
-- **Always Redraw (1536×2048)** — Full Retina resolution via `CARenderServerRenderDisplay` on every frame.
+- **Clone 1344×1792 (sharper)** — Higher-resolution hardware display clone at 8 Mbit/s (sharpest 60 fps text on A7).
+- **Clone 1536×2048 (full Retina)** — Native full-Retina hardware display clone at 10 Mbit/s (60 fps on A8X and newer iPads; ~50 fps on A7, where the hardware H.264 encoder caps out at 51 fps).
+- **Mixed Redraw + Copy (1536×2048)** — Full Retina fallback combining `CARenderServerRenderDisplay` with `IOMobileFramebuffer` buffer copies.
+- **Always Redraw (1536×2048)** — Full Retina fallback via `CARenderServerRenderDisplay` on every frame.
 - **Buffer Copy Only (1 buffer)** — Zero extra GPU draw work on the iPad (~20–30 fps from the single framebuffer surface iOS exposes to user space).
+
+---
+
+## Performance Tuning for Older iPads (A7 / A8)
+
+On first-generation 64-bit Retina iPads like the **iPad Air 1** and **iPad mini 2 / 3** (Apple A7), the GPU is memory-bandwidth-bound on iOS 12's multi-pass Gaussian blur overlays, and full-screen radial app-launch zooms change every H.264 macroblock at once.
+
+Enabling two stock iOS 12 settings makes both the iPad itself and `iPad Screen` significantly smoother (and continues to apply even when unjailbroken):
+
+1. **Settings → General → Accessibility → Increase Contrast → Reduce Transparency**
+   - Replaces live Gaussian blurs (Today/Spotlight search, Control Center, Notification Center, Dock, folders) with solid fills so `Clone` mode adds zero GPU slowdown on the iPad (keeping the iPad's own display pinned at ~59 fps).
+2. **Settings → General → Accessibility → Reduce Motion**
+   - Replaces full-screen radial app-open/close zooms and Home-screen wallpaper parallax with a quick crossfade, eliminating H.264 bitrate spikes and catch-up lag when opening apps.
+
+*(Optional)* If you deployed `helper/probe` (`bash helper/deploy.sh probe`), you can also check or toggle both settings at once over SSH without restarting SpringBoard:
+
+```powershell
+ssh -i "$HOME\.ssh\ipad_ed25519" root@192.168.1.50 "/var/root/ipad-remote/probe fast on"
+```
+(Use `probe fast off` to turn both back off, or `probe fast` to print their current state.)
 
 ---
 

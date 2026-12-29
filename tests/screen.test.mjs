@@ -60,10 +60,11 @@ try {
     }
     // The iPad encoder's own headers (both without and with colour info), checked by ffmpeg after our addition.
     ok('asks for 1152x1536 video', told().includes('video 1152 1536 5000'), told().slice(0, 4));
-    clear(); await p.select('#mode', '1536 2048 12000 2'); await sl(100);
+    clear(); await p.select('#mode', '1536 2048 10000 0'); await sl(100);
+    await p.select('#mode', '1536 2048 12000 2'); await sl(100);
     await p.select('#mode', '1344 1792 5000 3'); await sl(100);
     await p.select('#mode', '1152 1536 5000 0'); await sl(100);
-    ok('switches capture modes live', since().join() === 'video 1536 2048 12000 2,video 1344 1792 5000 3,video 1152 1536 5000', since());
+    ok('switches capture modes live', since().join() === 'video 1536 2048 10000,video 1536 2048 12000 2,video 1344 1792 5000 3,video 1152 1536 5000', since());
     const sps = await p.evaluate(() => [...framesInOrder(new Uint8Array([0, 0, 0, 1, 0x67, 0x42, 0, 0x33, 0xab, 0x40, 0x30, 0, 0x80, 0xc8, 0, 0, 0, 1, 0x28, 0xce, 0x0d, 0xc3]))]);
     fs.writeFileSync(path.join(DIR, 'sps.h264'), Buffer.from([...sps, 0, 0, 0, 1, 0x65, 0x88]));
     const said = spawnSync('ffmpeg', ['-v', 'trace', '-f', 'h264', '-i', path.join(DIR, 'sps.h264'), '-c', 'copy', '-bsf:v', 'trace_headers', '-f', 'null', '-'], { encoding: 'utf8' }).stderr;
